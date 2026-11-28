@@ -1,8 +1,7 @@
 
-import json
+import uuid
 from dataclasses import dataclass
 from threading import Thread
-from typing import Generator
 
 from flask import current_app
 from injector import inject
@@ -11,7 +10,6 @@ from langchain_openai import ChatOpenAI
 
 from internal.core.agent.agents import FunctionCallAgent, ReACTAgent
 from internal.core.agent.entities.agent_entity import AgentConfig
-from internal.core.agent.entities.queue_entity import QueueEvent
 from internal.core.memory import TokenBufferMemory
 from internal.entity.app_entity import AppStatus
 from internal.entity.conversation_entity import InvokeFrom, MessageStatus
@@ -21,6 +19,7 @@ from internal.model import Account, EndUser, Conversation, Message
 from internal.schema.openapi_schema import OpenAPIChatReq
 from pkg.response import Response
 from pkg.db import SQLAlchemy
+from .agent_stream_service import AgentStreamService
 from .app_config_service import AppConfigService
 from .app_service import AppService
 from .base_service import BaseService
@@ -40,6 +39,7 @@ class OpenAPIService(BaseService):
     app_config_service: AppConfigService
     conversation_service: ConversationService
     language_model_service: LanguageModelService
+    agent_stream_service: AgentStreamService
 
     def chat(self, req: OpenAPIChatReq, account: Account):
         """根据传递的请求+账号信息发起聊天对话，返回数据为块内容或者生成器"""
@@ -157,54 +157,28 @@ class OpenAPIService(BaseService):
 
         # 16.根据stream类型差异执行不同的代码
         if req.stream.data is True:
-            agent_thoughts_dict = {}
+            # 16.1 提前生成任务id，便于断连时写入停止标志
+            task_id = uuid.uuid4()
+            agent_state["task_id"] = task_id
 
-            def handle_stream() -> Generator:
-                """流式事件处理器，在Python只要在函数内部使用了yield关键字，那么这个函数的返回值类型肯定是生成器"""
-                for agent_thought in agent.stream(agent_state):
-                    # 提取thought以及answer
-                    event_id = str(agent_thought.id)
-
-                    # 将数据填充到agent_thought，便于存储到数据库服务中
-                    if agent_thought.event != QueueEvent.PING:
-                        # 除了agent_message/agent_reasoning数据为叠加，其他均为覆盖
-                        if agent_thought.event in (QueueEvent.AGENT_MESSAGE, QueueEvent.AGENT_REASONING):
-                            if event_id not in agent_thoughts_dict:
-                                # 初始化智能体消息事件
-                                agent_thoughts_dict[event_id] = agent_thought
-                            else:
-                                # 叠加智能体消息
-                                agent_thoughts_dict[event_id] = agent_thoughts_dict[event_id].model_copy(update={
-                                    "thought": agent_thoughts_dict[event_id].thought + agent_thought.thought,
-                                    "answer": agent_thoughts_dict[event_id].answer + agent_thought.answer,
-                                    "latency": agent_thought.latency,
-                                })
-                        else:
-                            # 处理其他类型事件的消息
-                            agent_thoughts_dict[event_id] = agent_thought
-                    data = {
-                        **agent_thought.model_dump(include={
-                            "event", "thought", "observation", "tool", "tool_input", "answer", "latency",
-                        }),
-                        "id": event_id,
-                        "end_user_id": end_user_id,
-                        "conversation_id": conversation_id,
-                        "message_id": message_id,
-                        "task_id": str(agent_thought.task_id),
-                    }
-                    yield f"event: {agent_thought.event.value}\ndata:{json.dumps(data)}\n\n"
-
-                # 22.将消息以及推理过程添加到数据库
-                self.conversation_service.save_agent_thoughts(
-                    account_id=account.id,
-                    app_id=app.id,
-                    app_config=app_config,
-                    conversation_id=conversation.id,
-                    message_id=message.id,
-                    agent_thoughts=[agent_thought for agent_thought in agent_thoughts_dict.values()],
-                )
-
-            return handle_stream()
+            return self.agent_stream_service.stream_agent(
+                agent=agent,
+                agent_state=agent_state,
+                extra={
+                    "end_user_id": end_user_id,
+                    "conversation_id": conversation_id,
+                    "message_id": message_id,
+                },
+                app=app,
+                app_config=app_config,
+                conversation_id=conversation.id,
+                message_id=message.id,
+                account_id=account.id,
+                invoke_from=InvokeFrom.DEBUGGER,
+                task_id=task_id,
+                # 开放API为对外契约，保持字段全量输出
+                compat=True,
+            )
 
         # 17.块内容输出
         agent_result = agent.invoke(agent_state)

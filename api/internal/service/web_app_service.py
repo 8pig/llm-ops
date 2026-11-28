@@ -1,5 +1,5 @@
 
-import json
+import uuid
 from dataclasses import dataclass
 from typing import Generator, Any
 from uuid import UUID
@@ -10,7 +10,6 @@ from sqlalchemy import desc
 
 from internal.core.agent.agents import FunctionCallAgent, ReACTAgent, AgentQueueManager
 from internal.core.agent.entities.agent_entity import AgentConfig
-from internal.core.agent.entities.queue_entity import QueueEvent
 from internal.core.language_model.entities.model_entity import ModelFeature
 from internal.core.memory import TokenBufferMemory
 from internal.entity.app_entity import AppStatus
@@ -20,6 +19,7 @@ from internal.exception import NotFoundException, ForbiddenException
 from internal.model import App, Account, Conversation, Message
 from internal.schema.web_app_schema import WebAppChatReq
 from pkg.db import SQLAlchemy
+from .agent_stream_service import AgentStreamService
 from .app_config_service import AppConfigService
 from .base_service import BaseService
 from .conversation_service import ConversationService
@@ -36,6 +36,7 @@ class WebAppService(BaseService):
     retrieval_service: RetrievalService
     conversation_service: ConversationService
     language_model_service: LanguageModelService
+    agent_stream_service: AgentStreamService
 
     def get_web_app(self, token: str) -> App:
         """根据传递的token获取WebApp实例"""
@@ -163,65 +164,27 @@ class WebAppService(BaseService):
             ),
         )
 
-        # 13.定义字典存储推理过程，并调用智能体获取消息
-        agent_thoughts = {}
-        for agent_thought in agent.stream({
-            "messages": [llm.convert_to_human_message(req.query.data, req.image_urls.data)],
-            "history": history,
-            "long_term_memory": conversation.summary,
-        }):
-            # 14.提取thought以及answer
-            event_id = str(agent_thought.id)
-
-            # 15.将数据填充到agent_thought，便于存储到数据库服务中
-            if agent_thought.event != QueueEvent.PING:
-                # 16.除了agent_message/agent_reasoning数据为叠加，其他均为覆盖
-                if agent_thought.event in (QueueEvent.AGENT_MESSAGE, QueueEvent.AGENT_REASONING):
-                    if event_id not in agent_thoughts:
-                        # 17.初始化智能体消息事件
-                        agent_thoughts[event_id] = agent_thought
-                    else:
-                        # 18.叠加智能体消息
-                        agent_thoughts[event_id] = agent_thoughts[event_id].model_copy(update={
-                            "thought": agent_thoughts[event_id].thought + agent_thought.thought,
-                            # 消息相关数据
-                            "message": agent_thought.message,
-                            "message_token_count": agent_thought.message_token_count,
-                            "message_unit_price": agent_thought.message_unit_price,
-                            "message_price_unit": agent_thought.message_price_unit,
-                            # 答案相关数据
-                            "answer": agent_thoughts[event_id].answer + agent_thought.answer,
-                            "answer_token_count": agent_thought.answer_token_count,
-                            "answer_unit_price": agent_thought.answer_unit_price,
-                            "answer_price_unit": agent_thought.answer_price_unit,
-                            # Agent推理统计相关
-                            "total_token_count": agent_thought.total_token_count,
-                            "total_price": agent_thought.total_price,
-                            "latency": agent_thought.latency,
-                        })
-                else:
-                    # 19.处理其他类型事件的消息
-                    agent_thoughts[event_id] = agent_thought
-            data = {
-                **agent_thought.model_dump(include={
-                    "event", "thought", "observation", "tool", "tool_input", "answer",
-                    "total_token_count", "total_price", "latency",
-                }),
-                "id": event_id,
+        # 13.构建智能体状态数据并流式输出事件
+        task_id = uuid.uuid4()
+        return self.agent_stream_service.stream_agent(
+            agent=agent,
+            agent_state={
+                "messages": [llm.convert_to_human_message(req.query.data, req.image_urls.data)],
+                "history": history,
+                "long_term_memory": conversation.summary,
+                "task_id": task_id,
+            },
+            extra={
                 "conversation_id": str(conversation.id),
                 "message_id": str(message.id),
-                "task_id": str(agent_thought.task_id),
-            }
-            yield f"event: {agent_thought.event.value}\ndata:{json.dumps(data)}\n\n"
-
-        # 20.将消息以及推理过程添加到数据库
-        self.conversation_service.save_agent_thoughts(
-            account_id=account.id,
-            app_id=app.id,
+            },
+            app=app,
             app_config=app_config,
             conversation_id=conversation.id,
             message_id=message.id,
-            agent_thoughts=[agent_thought for agent_thought in agent_thoughts.values()],
+            account_id=account.id,
+            invoke_from=InvokeFrom.WEB_APP,
+            task_id=task_id,
         )
 
     def stop_web_app_chat(self, token: str, task_id: UUID, account: Account):

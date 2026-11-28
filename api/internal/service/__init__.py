@@ -15,6 +15,7 @@ from .keyword_table_service import KeywordTableService
 from .segment_service import SegmentService
 from .retrieval_service import RetrievalService
 from .conversation_service import ConversationService
+from .agent_stream_service import AgentStreamService
 from .jwt_service import JwtService
 from .account_service import AccountService
 from .oauth_service import OAuthService
@@ -49,6 +50,7 @@ __all__ = [
     "SegmentService",
     "RetrievalService",
     "ConversationService",
+    "AgentStreamService",
     "JwtService",
     "AccountService",
     "OAuthService",

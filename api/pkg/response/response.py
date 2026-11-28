@@ -84,4 +84,10 @@ def compact_generate_response(response: Union[Response, Generator]) -> FlaskResp
             stream_with_context(generate()),
             status=200,
             mimetype="text/event-stream",
+            headers={
+                # 禁用各级代理的响应缓冲，保证事件逐帧下发
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+                "Connection": "keep-alive",
+            },
         )

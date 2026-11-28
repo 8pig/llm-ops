@@ -208,7 +208,8 @@ class FunctionCallAgent(BaseAgent):
                         task_id=state["task_id"],
                         event=QueueEvent.AGENT_MESSAGE,
                         thought=content,
-                        message=messages_to_dict(state["messages"]),
+                        # 流式分片不携带消息列表，避免每个token都做一次全量序列化
+                        # 消息列表由下方收尾的汇总事件统一提交一次
                         answer=content,
                         latency=(time.perf_counter() - start_at),
                     ))
